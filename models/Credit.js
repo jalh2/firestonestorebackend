@@ -14,7 +14,7 @@ const creditSchema = new mongoose.Schema({
   },
   status: {
     type: String,
-    enum: ['pending', 'paid'],
+    enum: ['pending', 'partial', 'paid'],
     default: 'pending'
   },
   preferredCurrency: {
@@ -39,6 +39,20 @@ const creditSchema = new mongoose.Schema({
     type: Number, 
     default: 0
   },
+  amountPaidLRD: {
+    type: Number,
+    default: 0
+  },
+  payments: [{
+    amountLRD: { type: Number, default: 0 },
+    amountUSD: { type: Number, default: 0 },
+    currency: { type: String, enum: ['LRD', 'USD', 'BOTH'] },
+    change: { type: Number, default: 0 },
+    changeCurrency: { type: String, enum: ['LRD', 'USD'] },
+    currencyRate: { type: Number },
+    transaction: { type: mongoose.Schema.Types.ObjectId, ref: 'Transaction' },
+    date: { type: Date, default: Date.now }
+  }],
   paidAt: { 
     type: Date
   },

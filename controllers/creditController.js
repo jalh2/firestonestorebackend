@@ -115,8 +115,10 @@ const getCredits = async (req, res) => {
     const query = { store };
     
     // Add status filter if provided
-    if (status && ['pending', 'paid'].includes(status)) {
+    if (status && ['pending', 'partial', 'paid'].includes(status)) {
       query.status = status;
+    } else if (status === 'unpaid') {
+      query.status = { $in: ['pending', 'partial'] };
     }
 
     const credits = await Credit.find(query)
@@ -190,34 +192,38 @@ const payCredit = async (req, res) => {
       return res.status(400).json({ error: 'Store is required' });
     }
 
-    // Find the credit
-    const credit = await Credit.findOne({ _id: id, store, status: 'pending' });
+    // Find the credit (pending or partially paid)
+    const credit = await Credit.findOne({ _id: id, store, status: { $in: ['pending', 'partial'] } });
     if (!credit) {
-      return res.status(404).json({ error: 'Pending credit not found' });
+      return res.status(404).json({ error: 'Unpaid credit not found' });
     }
+
+    const EXCHANGE_RATE = currencyRate || 197;
 
     // Validate payment information based on currency
     if (currency === 'LRD') {
-      if (typeof amountReceivedLRD !== 'number' || amountReceivedLRD < credit.totalLRD) {
-        return res.status(400).json({ error: 'Amount received in LRD must be greater than or equal to the total' });
+      if (typeof amountReceivedLRD !== 'number' || amountReceivedLRD <= 0) {
+        return res.status(400).json({ error: 'Amount received in LRD must be greater than zero' });
       }
     } else if (currency === 'USD') {
-      if (typeof amountReceivedUSD !== 'number' || amountReceivedUSD < credit.totalUSD) {
-        return res.status(400).json({ error: 'Amount received in USD must be greater than or equal to the total' });
+      if (typeof amountReceivedUSD !== 'number' || amountReceivedUSD <= 0) {
+        return res.status(400).json({ error: 'Amount received in USD must be greater than zero' });
       }
     } else if (currency === 'BOTH') {
       if (typeof amountReceivedLRD !== 'number' || typeof amountReceivedUSD !== 'number') {
         return res.status(400).json({ error: 'Both LRD and USD amounts must be provided for split payment' });
       }
-      
-      // Check if combined payment is sufficient using the dynamic exchange rate
-      const EXCHANGE_RATE = currencyRate || 197;
-      const totalPaymentValueLRD = amountReceivedLRD + (amountReceivedUSD * EXCHANGE_RATE);
-      
-      if (totalPaymentValueLRD < credit.totalLRD) {
-        return res.status(400).json({ error: 'Combined payment amount is insufficient' });
+      if (amountReceivedLRD <= 0 && amountReceivedUSD <= 0) {
+        return res.status(400).json({ error: 'Payment amount must be greater than zero' });
       }
+    } else {
+      return res.status(400).json({ error: 'Invalid payment currency' });
     }
+
+    // Compute the value of this payment in LRD and the remaining balance
+    const paymentValueLRD = (amountReceivedLRD || 0) + ((amountReceivedUSD || 0) * EXCHANGE_RATE);
+    const remainingLRD = Math.max(0, credit.totalLRD - (credit.amountPaidLRD || 0));
+    const isPaidInFull = paymentValueLRD >= remainingLRD - 0.001;
 
     // Create a transaction for the payment
     const transaction = new Transaction({
@@ -228,17 +234,32 @@ const payCredit = async (req, res) => {
       amountReceivedUSD: currency === 'LRD' ? 0 : amountReceivedUSD,
       change,
       changeCurrency: currency === 'BOTH' ? changeCurrency : currency,
-      totalLRD: credit.totalLRD,
-      totalUSD: credit.totalUSD,
+      totalLRD: isPaidInFull ? credit.totalLRD : paymentValueLRD,
+      totalUSD: isPaidInFull ? credit.totalUSD : paymentValueLRD / EXCHANGE_RATE,
       type: 'sale'
     });
 
     await transaction.save();
 
-    // Update the credit to paid
-    credit.status = 'paid';
-    credit.paidAt = new Date();
-    credit.paymentTransaction = transaction._id;
+    // Record the payment on the credit
+    credit.payments.push({
+      amountLRD: amountReceivedLRD || 0,
+      amountUSD: amountReceivedUSD || 0,
+      currency,
+      change: change || 0,
+      changeCurrency: currency === 'BOTH' ? changeCurrency : currency,
+      currencyRate: EXCHANGE_RATE,
+      transaction: transaction._id
+    });
+    credit.amountPaidLRD = (credit.amountPaidLRD || 0) + Math.min(paymentValueLRD, remainingLRD);
+
+    if (isPaidInFull) {
+      credit.status = 'paid';
+      credit.paidAt = new Date();
+      credit.paymentTransaction = transaction._id;
+    } else {
+      credit.status = 'partial';
+    }
     await credit.save();
 
     res.status(200).json({ 
@@ -275,8 +296,10 @@ const getCreditsByDateRange = async (req, res) => {
     };
 
     // Add status filter if provided
-    if (status && ['pending', 'paid'].includes(status)) {
+    if (status && ['pending', 'partial', 'paid'].includes(status)) {
       query.status = status;
+    } else if (status === 'unpaid') {
+      query.status = { $in: ['pending', 'partial'] };
     }
 
     const credits = await Credit.find(query).sort({ date: -1 });
@@ -307,22 +330,26 @@ const getCreditBalance = async (req, res) => {
       return res.status(400).json({ error: 'Store parameter is required' });
     }
 
-    // Get pending credits
-    const pendingCredits = await Credit.find({ store, status: 'pending' });
+    // Get unpaid credits (pending + partially paid)
+    const pendingCredits = await Credit.find({ store, status: { $in: ['pending', 'partial'] } });
     
-    // Calculate totals for pending credits
+    // Calculate outstanding balances for unpaid credits
     const pendingTotals = pendingCredits.reduce((acc, credit) => {
-      acc.totalLRD += credit.totalLRD;
-      acc.totalUSD += credit.totalUSD;
+      const lastPayment = credit.payments[credit.payments.length - 1];
+      const rate = (lastPayment && lastPayment.currencyRate) || 197;
+      const remainingLRD = Math.max(0, credit.totalLRD - (credit.amountPaidLRD || 0));
+      const remainingUSD = remainingLRD / rate;
+      acc.totalLRD += remainingLRD;
+      acc.totalUSD += remainingUSD;
       acc.count += 1;
       
       // Count by preferred currency
       if (credit.preferredCurrency === 'LRD') {
         acc.lrdCount += 1;
-        acc.lrdTotal += credit.totalLRD;
+        acc.lrdTotal += remainingLRD;
       } else {
         acc.usdCount += 1;
-        acc.usdTotal += credit.totalUSD;
+        acc.usdTotal += remainingUSD;
       }
       
       return acc;
