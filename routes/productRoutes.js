@@ -1,12 +1,15 @@
 const express = require('express');
 const router = express.Router();
-const { createProduct, getProducts, getAllProducts, getProductById, updateProduct, deleteProduct, deleteAllProducts, getInventorySummary, bulkUpdateProducts } = require('../controllers/productController');
+const { createProduct, getProducts, getAllProducts, getProductShelves, getProductById, updateProduct, deleteProduct, deleteAllProducts, getInventorySummary, bulkUpdateProducts } = require('../controllers/productController');
 const upload = require('../middleware/upload');
 
 // Product routes will be added here
 
 // Get inventory summary
 router.get('/summary', getInventorySummary);
+
+// Get distinct shelves summary for a store
+router.get('/shelves', getProductShelves);
 
 // Get all products
 router.get('/', getProducts);

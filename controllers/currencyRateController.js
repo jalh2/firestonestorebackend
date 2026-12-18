@@ -1,5 +1,6 @@
 const CurrencyRate = require('../models/CurrencyRate');
 const Product = require('../models/Product');
+const { logAction } = require('../utils/auditLogger');
 
 // Get the current currency rate
 exports.getCurrentRate = async (req, res) => {
@@ -36,6 +37,7 @@ exports.updateRate = async (req, res) => {
 
     // Find the existing rate or create a new one
     let rate = await CurrencyRate.findOne();
+    const previousRate = rate ? rate.lrdToUsd : null;
     
     if (rate) {
       // Update existing rate
@@ -72,6 +74,22 @@ exports.updateRate = async (req, res) => {
     );
     
     console.log(`[CurrencyRate] Product update result: Matched ${updateResult.matchedCount}, Modified ${updateResult.modifiedCount}`);
+
+    await logAction({
+      req,
+      action: 'CURRENCY_RATE_UPDATE',
+      category: 'SETTINGS',
+      store: req.actor?.store || req.body?.store || '',
+      targetType: 'CurrencyRate',
+      targetId: rate._id,
+      summary: `Updated currency exchange rate from ${previousRate ?? 'unset'} to ${Number(lrdToUsd)} LRD/USD (${updateResult.modifiedCount} products updated)`,
+      details: {
+        previousRate,
+        newRate: Number(lrdToUsd),
+        matchedProducts: updateResult.matchedCount,
+        modifiedProducts: updateResult.modifiedCount
+      }
+    });
     
     res.status(200).json(rate);
   } catch (error) {

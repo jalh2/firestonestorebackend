@@ -7,6 +7,16 @@ const creditSchema = new mongoose.Schema({
     required: true,
     trim: true
   },
+  employeeId: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  creditorId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Creditor',
+    default: null
+  },
   store: {
     type: String,
     required: true,
@@ -71,6 +81,8 @@ const creditSchema = new mongoose.Schema({
 // Create index for store, customerName and date for efficient querying
 creditSchema.index({ store: 1, customerName: 1, date: -1 });
 creditSchema.index({ store: 1, status: 1 });
+creditSchema.index({ store: 1, creditorId: 1, date: -1 });
+creditSchema.index({ store: 1, employeeId: 1, date: -1 });
 
 const Credit = mongoose.model('Credit', creditSchema);
 

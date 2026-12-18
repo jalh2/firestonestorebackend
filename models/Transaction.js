@@ -13,6 +13,16 @@ const transactionSchema = new mongoose.Schema({
     type: String,
     trim: true
   },
+  employeeId: {
+    type: String,
+    trim: true,
+    default: ''
+  },
+  creditorId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Creditor',
+    default: null
+  },
   creditId: {
     type: mongoose.Schema.Types.ObjectId,
     ref: 'Credit',

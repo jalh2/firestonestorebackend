@@ -6,7 +6,8 @@
   "scripts": {
     "start": "node server.js",
     "dev": "nodemon server.js",
-    "upload:products": "node scripts/uploadProductsFromExcel.js"
+    "upload:products": "node scripts/uploadProductsFromExcel.js",
+    "delete:credits": "node scripts/deleteAllCreditTransactions.js"
   },
   "dependencies": {
     "cors": "^2.8.5",

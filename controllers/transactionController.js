@@ -1,9 +1,11 @@
 const Transaction = require('../models/Transaction');
 const Product = require('../models/Product');
+const { logAction } = require('../utils/auditLogger');
 
 // Transaction controller methods will be added here
 
 const Credit = require('../models/Credit'); // Make sure Credit model is imported
+const { resolveOrCreateCreditor, recalculateCreditorTotals } = require('../utils/creditorHelper');
 const createTransaction = async (req, res) => {
   console.log('[TransactionController] Entered createTransaction function.');
   try {
@@ -19,6 +21,8 @@ const createTransaction = async (req, res) => {
       totalUSD,
       currencyRate,
       customerName, // Added for credit transactions
+      employeeId, // Employee ID # for credit transactions
+      creditorId, // Linked Creditor _id for credit transactions
       // New discount fields
       discountType,
       discountValue,
@@ -85,12 +89,29 @@ const createTransaction = async (req, res) => {
       if (totalPaymentValueLRD < totalLRD) {
         return res.status(400).json({ error: 'Combined payment amount is insufficient' });
       }
-    } else if (currency === 'CREDIT') {
-      if (!customerName) {
+    }
+
+    let resolvedCreditor = null;
+    let resolvedCustomerName = typeof customerName === 'string' ? customerName.trim() : '';
+    let resolvedEmployeeId = typeof employeeId === 'string' ? employeeId.trim() : '';
+
+    if (currency === 'CREDIT') {
+      resolvedCreditor = await resolveOrCreateCreditor({
+        store,
+        creditorId,
+        customerName: resolvedCustomerName,
+        employeeId: resolvedEmployeeId
+      });
+
+      if (resolvedCreditor) {
+        resolvedCustomerName = resolvedCreditor.fullName;
+        resolvedEmployeeId = resolvedCreditor.employeeId;
+      }
+
+      if (!resolvedCustomerName) {
         return res.status(400).json({ error: 'Customer name is required for credit transactions' });
       }
       // For CREDIT, no cash is received upfront, so no amount validation here.
-      // Actual credit limit/balance check would go here if implemented.
     }
 
     // Create transaction with the appropriate payment details
@@ -98,7 +119,9 @@ const createTransaction = async (req, res) => {
       productsSold: enhancedProductsSold,
       currency,
       store,
-      customerName: currency === 'CREDIT' ? customerName : undefined,
+      customerName: currency === 'CREDIT' ? resolvedCustomerName : undefined,
+      employeeId: currency === 'CREDIT' ? resolvedEmployeeId : undefined,
+      creditorId: currency === 'CREDIT' && resolvedCreditor ? resolvedCreditor._id : null,
       amountReceivedLRD: currency === 'CREDIT' ? 0 : (currency === 'USD' ? 0 : amountReceivedLRD),
       amountReceivedUSD: currency === 'CREDIT' ? 0 : (currency === 'LRD' ? 0 : amountReceivedUSD),
       change: currency === 'CREDIT' ? 0 : change,
@@ -108,7 +131,9 @@ const createTransaction = async (req, res) => {
       discountType: discountType || 'none',
       discountValue: discountValue || 0,
       discountAmount: discountAmount || 0,
-      subtotal: subtotal || 0
+      subtotal: subtotal || 0,
+      cashierId: cashierId || undefined,
+      cashierName: cashierName || undefined
     };
 
     // Only include changeCurrency for non-credit transactions
@@ -129,7 +154,9 @@ const createTransaction = async (req, res) => {
       }));
 
       const creditSale = new Credit({
-        customerName: transaction.customerName,
+        customerName: resolvedCustomerName,
+        employeeId: resolvedEmployeeId,
+        creditorId: resolvedCreditor ? resolvedCreditor._id : null,
         store: transaction.store,
         productsSold: creditProductsSold,
         totalLRD: transaction.totalLRD,
@@ -140,13 +167,66 @@ const createTransaction = async (req, res) => {
       });
       await creditSale.save();
 
+      if (resolvedCreditor) {
+        await recalculateCreditorTotals(resolvedCreditor._id, EXCHANGE_RATE);
+      }
+
       const updatedTransaction = await Transaction.findByIdAndUpdate(
         transaction._id,
         { $set: { creditId: creditSale._id } },
         { new: true }
       );
+
+      await logAction({
+        req,
+        action: 'SALE_CREATE',
+        category: 'SALES',
+        store: transaction.store,
+        targetType: 'Transaction',
+        targetId: transaction._id,
+        summary: `Created credit sale for "${resolvedCustomerName}"${resolvedEmployeeId ? ` (ID #: ${resolvedEmployeeId})` : ''} (${enhancedProductsSold.length} item(s), LRD ${Number(transaction.totalLRD || 0).toFixed(2)} / $${Number(transaction.totalUSD || 0).toFixed(2)})`,
+        details: {
+          transactionId: String(transaction._id),
+          creditId: String(creditSale._id),
+          creditorId: resolvedCreditor ? String(resolvedCreditor._id) : null,
+          currency: transaction.currency,
+          customerName: resolvedCustomerName,
+          employeeId: resolvedEmployeeId,
+          itemCount: enhancedProductsSold.length,
+          totalLRD: transaction.totalLRD || 0,
+          totalUSD: transaction.totalUSD || 0,
+          discountType: transaction.discountType || 'none',
+          discountAmount: transaction.discountAmount || 0,
+          cashierName: cashierName || req.actor?.username || ''
+        }
+      });
+
       res.status(201).json(updatedTransaction || transaction);
     } else {
+      await logAction({
+        req,
+        action: 'SALE_CREATE',
+        category: 'SALES',
+        store: transaction.store,
+        targetType: 'Transaction',
+        targetId: transaction._id,
+        summary: `Completed ${transaction.currency} sale (${enhancedProductsSold.length} item(s), LRD ${Number(transaction.totalLRD || 0).toFixed(2)} / $${Number(transaction.totalUSD || 0).toFixed(2)})`,
+        details: {
+          transactionId: String(transaction._id),
+          currency: transaction.currency,
+          itemCount: enhancedProductsSold.length,
+          totalLRD: transaction.totalLRD || 0,
+          totalUSD: transaction.totalUSD || 0,
+          amountReceivedLRD: transaction.amountReceivedLRD || 0,
+          amountReceivedUSD: transaction.amountReceivedUSD || 0,
+          change: transaction.change || 0,
+          changeCurrency: transaction.changeCurrency || '',
+          discountType: transaction.discountType || 'none',
+          discountAmount: transaction.discountAmount || 0,
+          cashierName: cashierName || req.actor?.username || ''
+        }
+      });
+
       res.status(201).json(transaction);
     }
   } catch (error) {
@@ -729,6 +809,29 @@ const createReturnTransaction = async (req, res) => {
     });
 
     await transaction.save();
+
+    await logAction({
+      req,
+      action: 'RETURN_CREATE',
+      category: 'RETURNS',
+      store,
+      targetType: 'Transaction',
+      targetId: transaction._id,
+      summary: `Processed return of ${enhancedProductsReturned.length} item(s) (LRD ${Number(totalLRD || 0).toFixed(2)} / $${Number(totalUSD || 0).toFixed(2)})`,
+      details: {
+        transactionId: String(transaction._id),
+        currency,
+        totalLRD,
+        totalUSD,
+        returnReason: transaction.returnReason,
+        originalTransactionId: originalTransactionId || null,
+        items: enhancedProductsReturned.map((i) => ({
+          productName: i.productName,
+          quantity: i.quantity
+        }))
+      }
+    });
+
     res.status(201).json(transaction);
   } catch (error) {
     console.error('Return transaction error:', error);

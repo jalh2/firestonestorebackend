@@ -4,6 +4,8 @@ const Product = require('../models/Product');
 const Transaction = require('../models/Transaction');
 const CurrencyRate = require('../models/CurrencyRate');
 const Credit = require('../models/Credit');
+const Creditor = require('../models/Creditor');
+const { logAction } = require('../utils/auditLogger');
 
 // Map model names to their actual model objects for easier dynamic access
 const modelMap = {
@@ -12,6 +14,7 @@ const modelMap = {
   'Transaction': Transaction,
   'CurrencyRate': CurrencyRate,
   'Credit': Credit,
+  'Creditor': Creditor,
 };
 
 const COLLECTIONS_TO_SYNC = [
@@ -20,6 +23,7 @@ const COLLECTIONS_TO_SYNC = [
   { modelName: 'User', collectionName: 'users' },
   { modelName: 'CurrencyRate', collectionName: 'currencyrates' }, // Or 'currencyRates' - check actual model/collection name
   { modelName: 'Credit', collectionName: 'credits' },
+  { modelName: 'Creditor', collectionName: 'creditors' },
 ];
 
 const PRODUCT_COLLECTION_TO_PULL = [
@@ -28,7 +32,8 @@ const PRODUCT_COLLECTION_TO_PULL = [
 
 const TRANSACTION_CREDITS_TO_PULL = [
   { modelName: 'Transaction', collectionName: 'transactions' },
-  { modelName: 'Credit', collectionName: 'credits' }
+  { modelName: 'Credit', collectionName: 'credits' },
+  { modelName: 'Creditor', collectionName: 'creditors' }
 ];
 
 // Helper function to send SSE messages
@@ -214,6 +219,18 @@ const pushToOnline = async (req, res) => {
           totalCollections,
           progress: 100
         });
+        await logAction({
+          req,
+          action: 'SYNC_PUSH_TO_ONLINE',
+          category: 'SYNC',
+          store,
+          targetType: 'StoreSync',
+          targetId: store,
+          summary: `Push sync completed with ${errors.length} error(s) (${successfulSyncs}/${totalCollections} collections)`,
+          details: { successfulSyncs, totalCollections, errorCount: errors.length },
+          status: 'FAILURE',
+          actorOverride: req.actor || { username: adminUser.username, userType: adminUser.userType, store: adminUser.store }
+        });
       } else {
         sendSSE(res, 'syncComplete', {
           status: 'success',
@@ -222,10 +239,34 @@ const pushToOnline = async (req, res) => {
           totalCollections,
           progress: 100
         });
+        await logAction({
+          req,
+          action: 'SYNC_PUSH_TO_ONLINE',
+          category: 'SYNC',
+          store,
+          targetType: 'StoreSync',
+          targetId: store,
+          summary: `Pushed ${successfulSyncs}/${totalCollections} collections to online database`,
+          details: { successfulSyncs, totalCollections },
+          status: 'SUCCESS',
+          actorOverride: req.actor || { username: adminUser.username, userType: adminUser.userType, store: adminUser.store }
+        });
       }
 
     } catch (dbOrInitialSSEError) { 
       console.error('[SyncController] Error connecting to remote DB or during initial SSE setup:', dbOrInitialSSEError);
+      await logAction({
+        req,
+        action: 'SYNC_PUSH_TO_ONLINE',
+        category: 'SYNC',
+        store,
+        targetType: 'StoreSync',
+        targetId: store,
+        summary: `Push sync failed: ${dbOrInitialSSEError.message}`,
+        details: { error: dbOrInitialSSEError.message, code: dbOrInitialSSEError.code },
+        status: 'FAILURE',
+        actorOverride: req.actor || { username: adminUser.username, userType: adminUser.userType, store: adminUser.store }
+      });
       if (sseStarted && !res.writableEnded) {
         sendSSE(res, 'syncError', { type: 'critical', status: 'error', message: 'Failed during sync initialization: ' + dbOrInitialSSEError.message, code: dbOrInitialSSEError.code });
       } else if (!res.headersSent) {
@@ -428,6 +469,18 @@ const pullFromOnline = async (req, res) => {
           totalCollections,
           progress: 100
         });
+        await logAction({
+          req,
+          action: 'SYNC_PULL_FROM_ONLINE',
+          category: 'SYNC',
+          store,
+          targetType: 'StoreSync',
+          targetId: store,
+          summary: `Pull sync (${isProductPull ? 'products' : 'transactions/credits'}) completed with ${errors.length} error(s)`,
+          details: { type: isProductPull ? 'products' : 'transactions_credits', successfulSyncs, totalCollections, errorCount: errors.length },
+          status: 'FAILURE',
+          actorOverride: req.actor || { username: localUser.username, userType: localUser.userType, store: localUser.store }
+        });
       } else {
         sendSSE(res, 'syncComplete', {
           status: 'success',
@@ -437,10 +490,34 @@ const pullFromOnline = async (req, res) => {
           totalCollections,
           progress: 100
         });
+        await logAction({
+          req,
+          action: 'SYNC_PULL_FROM_ONLINE',
+          category: 'SYNC',
+          store,
+          targetType: 'StoreSync',
+          targetId: store,
+          summary: `Pulled ${successfulSyncs}/${totalCollections} collection(s) (${isProductPull ? 'products' : 'transactions/credits'}) from online database`,
+          details: { type: isProductPull ? 'products' : 'transactions_credits', successfulSyncs, totalCollections },
+          status: 'SUCCESS',
+          actorOverride: req.actor || { username: localUser.username, userType: localUser.userType, store: localUser.store }
+        });
       }
 
     } catch (dbOrInitialSSEError) {
       console.error('[SyncController-Pull] Error connecting to remote DB or during initial SSE setup for pull:', dbOrInitialSSEError);
+      await logAction({
+        req,
+        action: 'SYNC_PULL_FROM_ONLINE',
+        category: 'SYNC',
+        store,
+        targetType: 'StoreSync',
+        targetId: store,
+        summary: `Pull sync failed: ${dbOrInitialSSEError.message}`,
+        details: { error: dbOrInitialSSEError.message, code: dbOrInitialSSEError.code },
+        status: 'FAILURE',
+        actorOverride: req.actor || { username: localUser.username, userType: localUser.userType, store: localUser.store }
+      });
       if (sseStarted && !res.writableEnded) {
         sendSSE(res, 'syncError', { type: 'critical', direction: 'pull', status: 'error', message: 'Failed during download initialization: ' + dbOrInitialSSEError.message, code: dbOrInitialSSEError.code });
       } else if (!res.headersSent) {

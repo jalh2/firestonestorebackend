@@ -2,7 +2,8 @@ const express = require('express');
 const router = express.Router();
 const { 
   registerUser, 
-  loginUser, 
+  loginUser,
+  logoutUser,
   getUsers, 
   updateUserType, 
   getStores,
@@ -15,6 +16,7 @@ const {
 // Public routes
 router.post('/register', registerUser);
 router.post('/login', loginUser);
+router.post('/logout', logoutUser);
 router.get('/stores', getStores);
 router.get('/stores/:store/users', getUsersByStore);
 
