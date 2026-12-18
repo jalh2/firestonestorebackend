@@ -5,6 +5,7 @@ const Transaction = require('../models/Transaction');
 const CurrencyRate = require('../models/CurrencyRate');
 const Credit = require('../models/Credit');
 const Creditor = require('../models/Creditor');
+const CreditPayment = require('../models/CreditPayment');
 const { logAction } = require('../utils/auditLogger');
 
 // Map model names to their actual model objects for easier dynamic access
@@ -15,6 +16,7 @@ const modelMap = {
   'CurrencyRate': CurrencyRate,
   'Credit': Credit,
   'Creditor': Creditor,
+  'CreditPayment': CreditPayment,
 };
 
 const COLLECTIONS_TO_SYNC = [
@@ -24,6 +26,7 @@ const COLLECTIONS_TO_SYNC = [
   { modelName: 'CurrencyRate', collectionName: 'currencyrates' }, // Or 'currencyRates' - check actual model/collection name
   { modelName: 'Credit', collectionName: 'credits' },
   { modelName: 'Creditor', collectionName: 'creditors' },
+  { modelName: 'CreditPayment', collectionName: 'creditpayments' },
 ];
 
 const PRODUCT_COLLECTION_TO_PULL = [
@@ -33,7 +36,8 @@ const PRODUCT_COLLECTION_TO_PULL = [
 const TRANSACTION_CREDITS_TO_PULL = [
   { modelName: 'Transaction', collectionName: 'transactions' },
   { modelName: 'Credit', collectionName: 'credits' },
-  { modelName: 'Creditor', collectionName: 'creditors' }
+  { modelName: 'Creditor', collectionName: 'creditors' },
+  { modelName: 'CreditPayment', collectionName: 'creditpayments' }
 ];
 
 // Helper function to send SSE messages

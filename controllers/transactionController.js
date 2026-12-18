@@ -5,7 +5,8 @@ const { logAction } = require('../utils/auditLogger');
 // Transaction controller methods will be added here
 
 const Credit = require('../models/Credit'); // Make sure Credit model is imported
-const { resolveOrCreateCreditor, recalculateCreditorTotals } = require('../utils/creditorHelper');
+const { resolveOrCreateCreditor, recalculateCreditorTotals, round2 } = require('../utils/creditorHelper');
+const { fetchCombinedCreditPayments } = require('../utils/creditPaymentHelper');
 const createTransaction = async (req, res) => {
   console.log('[TransactionController] Entered createTransaction function.');
   try {
@@ -382,8 +383,9 @@ const getTransactionsByDateRange = async (req, res) => {
 const getSalesReport = async (req, res) => {
   try {
     const { startDate, endDate, store, allStores, cashierId } = req.query;
+    const isAllStores = allStores === 'true' || allStores === true;
     
-    if (!allStores && !store) {
+    if (!isAllStores && !store) {
       return res.status(400).json({ error: 'Either store parameter or allStores flag is required' });
     }
 
@@ -401,7 +403,7 @@ const getSalesReport = async (req, res) => {
       }
     };
 
-    if (!allStores) {
+    if (!isAllStores) {
       baseQuery.store = store;
     }
 
@@ -422,7 +424,41 @@ const getSalesReport = async (req, res) => {
     const recentTransactions = await Transaction.find(recentTransactionsQuery)
       .sort({ date: -1 })
       .limit(50)
-      .select('_id date store currency totalLRD totalUSD amountReceivedLRD amountReceivedUSD change productsSold type');
+      .select('_id date store currency customerName employeeId totalLRD totalUSD amountReceivedLRD amountReceivedUSD change changeCurrency productsSold type');
+
+    // Helper factories for daily & store buckets
+    const createDailyBucket = (dateKey) => ({
+      date: dateKey,
+      totalLRD: 0,
+      totalUSD: 0,
+      transactions: 0,
+      returns: 0,
+      items: 0,
+      creditLRD: 0,
+      creditUSD: 0,
+      creditCount: 0,
+      creditPaymentsLRD: 0,
+      creditPaymentsUSD: 0,
+      creditPaymentsCount: 0
+    });
+
+    const createStoreBucket = (storeName) => ({
+      store: storeName,
+      totalLRD: 0,
+      totalUSD: 0,
+      transactions: 0,
+      returns: 0,
+      items: 0,
+      creditLRD: 0,
+      creditUSD: 0,
+      creditCount: 0,
+      creditPaymentsLRD: 0,
+      creditPaymentsUSD: 0,
+      creditPaymentsCount: 0,
+      outstandingCreditLRD: 0,
+      outstandingCreditUSD: 0,
+      outstandingCreditCount: 0
+    });
 
     // Process transactions for report
     let dailyTotals = {};
@@ -437,7 +473,13 @@ const getSalesReport = async (req, res) => {
       totalAmountReceivedLRD: 0,
       totalAmountReceivedUSD: 0,
       totalChangeLRD: 0,
-      totalChangeUSD: 0
+      totalChangeUSD: 0,
+      creditSalesLRD: 0,
+      creditSalesUSD: 0,
+      creditSalesCount: 0,
+      creditPaymentsLRD: 0,
+      creditPaymentsUSD: 0,
+      creditPaymentsCount: 0
     };
 
     // Process sales transactions
@@ -445,14 +487,7 @@ const getSalesReport = async (req, res) => {
       // Process daily totals
       const dateKey = transaction.date.toISOString().split('T')[0];
       if (!dailyTotals[dateKey]) {
-        dailyTotals[dateKey] = {
-          date: dateKey,
-          totalLRD: 0,
-          totalUSD: 0,
-          transactions: 0,
-          returns: 0,
-          items: 0
-        };
+        dailyTotals[dateKey] = createDailyBucket(dateKey);
       }
 
       // Calculate actual sale values based on transaction currency
@@ -495,14 +530,7 @@ const getSalesReport = async (req, res) => {
 
       // Process store totals
       if (!storeTotals[transaction.store]) {
-        storeTotals[transaction.store] = {
-          store: transaction.store,
-          totalLRD: 0,
-          totalUSD: 0,
-          transactions: 0,
-          returns: 0,
-          items: 0
-        };
+        storeTotals[transaction.store] = createStoreBucket(transaction.store);
       }
 
       // Update store totals (using already calculated actualSaleLRD and actualSaleUSD)
@@ -552,14 +580,7 @@ const getSalesReport = async (req, res) => {
       // Process daily totals
       const dateKey = transaction.date.toISOString().split('T')[0];
       if (!dailyTotals[dateKey]) {
-        dailyTotals[dateKey] = {
-          date: dateKey,
-          totalLRD: 0,
-          totalUSD: 0,
-          transactions: 0,
-          returns: 0,
-          items: 0
-        };
+        dailyTotals[dateKey] = createDailyBucket(dateKey);
       }
 
       // Calculate actual return values based on transaction currency
@@ -587,14 +608,7 @@ const getSalesReport = async (req, res) => {
 
       // Process store totals
       if (!storeTotals[transaction.store]) {
-        storeTotals[transaction.store] = {
-          store: transaction.store,
-          totalLRD: 0,
-          totalUSD: 0,
-          transactions: 0,
-          returns: 0,
-          items: 0
-        };
+        storeTotals[transaction.store] = createStoreBucket(transaction.store);
       }
 
       // Update store totals for returns (using already calculated actualReturnLRD and actualReturnUSD)
@@ -639,17 +653,184 @@ const getSalesReport = async (req, res) => {
       });
     });
 
+    // --- Credit Totals for the Selected Period & Store Scope ---
+    const creditRangeQuery = {
+      date: { $gte: start, $lte: end }
+    };
+    if (!isAllStores) {
+      creditRangeQuery.store = store;
+    }
+    if (cashierId) {
+      const cashierCreditTxIds = salesTransactions
+        .filter((t) => t.currency === 'CREDIT')
+        .map((t) => t._id);
+      creditRangeQuery.transactionId = { $in: cashierCreditTxIds };
+    }
+
+    const periodCredits = await Credit.find(creditRangeQuery).lean();
+    const { payments: rawPeriodPayments } = await fetchCombinedCreditPayments({
+      store,
+      allStores: isAllStores,
+      startDate: start,
+      endDate: end
+    });
+
+    const cashierTxIdSet = cashierId
+      ? new Set(salesTransactions.map((t) => String(t._id)))
+      : null;
+
+    const periodPayments = cashierTxIdSet
+      ? rawPeriodPayments.filter((p) => p.transactionId && cashierTxIdSet.has(String(p.transactionId)))
+      : rawPeriodPayments;
+
+    const creditTotals = {
+      creditSalesLRD: 0,
+      creditSalesUSD: 0,
+      creditSalesCount: 0,
+      creditUnpaidInPeriodLRD: 0,
+      creditUnpaidInPeriodUSD: 0,
+      creditUnpaidInPeriodCount: 0,
+      creditPaidInPeriodLRD: 0,
+      creditPaidInPeriodUSD: 0,
+      creditPaymentsLRD: 0,
+      creditPaymentsUSD: 0,
+      creditPaymentsCount: 0,
+      creditPaymentsReceivedLRD: 0,
+      creditPaymentsReceivedUSD: 0
+    };
+
+    periodCredits.forEach((credit) => {
+      const cTotalLRD = Number(credit.totalLRD) || 0;
+      const cTotalUSD = Number(credit.totalUSD) || 0;
+      const isPaid = credit.status === 'paid';
+      const paidLRD = isPaid ? cTotalLRD : Math.min(cTotalLRD, Number(credit.amountPaidLRD) || 0);
+      const remLRD = isPaid ? 0 : Math.max(0, cTotalLRD - paidLRD);
+      const rate = cTotalUSD > 0 ? cTotalLRD / cTotalUSD : 197;
+      const remUSD = isPaid ? 0 : (cTotalLRD > 0 && cTotalUSD > 0 ? cTotalUSD * (remLRD / cTotalLRD) : remLRD / rate);
+      const paidUSD = isPaid ? (cTotalUSD > 0 ? cTotalUSD : paidLRD / rate) : (cTotalLRD > 0 && cTotalUSD > 0 ? cTotalUSD * (paidLRD / cTotalLRD) : paidLRD / rate);
+
+      creditTotals.creditSalesLRD += cTotalLRD;
+      creditTotals.creditSalesUSD += cTotalUSD;
+      creditTotals.creditSalesCount += 1;
+      creditTotals.creditPaidInPeriodLRD += paidLRD;
+      creditTotals.creditPaidInPeriodUSD += paidUSD;
+      if (!isPaid && remLRD > 0.001) {
+        creditTotals.creditUnpaidInPeriodLRD += remLRD;
+        creditTotals.creditUnpaidInPeriodUSD += remUSD;
+        creditTotals.creditUnpaidInPeriodCount += 1;
+      }
+
+      const dateKey = new Date(credit.date || credit.createdAt).toISOString().split('T')[0];
+      if (!dailyTotals[dateKey]) {
+        dailyTotals[dateKey] = createDailyBucket(dateKey);
+      }
+      dailyTotals[dateKey].creditLRD += cTotalLRD;
+      dailyTotals[dateKey].creditUSD += cTotalUSD;
+      dailyTotals[dateKey].creditCount += 1;
+
+      if (credit.store) {
+        if (!storeTotals[credit.store]) {
+          storeTotals[credit.store] = createStoreBucket(credit.store);
+        }
+        storeTotals[credit.store].creditLRD += cTotalLRD;
+        storeTotals[credit.store].creditUSD += cTotalUSD;
+        storeTotals[credit.store].creditCount += 1;
+      }
+    });
+
+    periodPayments.forEach((payment) => {
+      const appliedLRD = Number(payment.amountAppliedLRD) || 0;
+      const appliedUSD = Number(payment.amountAppliedUSD) || 0;
+      const receivedLRD = Number(payment.amountReceivedLRD) || 0;
+      const receivedUSD = Number(payment.amountReceivedUSD) || 0;
+
+      creditTotals.creditPaymentsLRD += appliedLRD;
+      creditTotals.creditPaymentsUSD += appliedUSD;
+      creditTotals.creditPaymentsCount += 1;
+      creditTotals.creditPaymentsReceivedLRD += receivedLRD;
+      creditTotals.creditPaymentsReceivedUSD += receivedUSD;
+
+      const dateKey = new Date(payment.date || payment.createdAt).toISOString().split('T')[0];
+      if (!dailyTotals[dateKey]) {
+        dailyTotals[dateKey] = createDailyBucket(dateKey);
+      }
+      dailyTotals[dateKey].creditPaymentsLRD += appliedLRD;
+      dailyTotals[dateKey].creditPaymentsUSD += appliedUSD;
+      dailyTotals[dateKey].creditPaymentsCount += 1;
+
+      if (payment.store) {
+        if (!storeTotals[payment.store]) {
+          storeTotals[payment.store] = createStoreBucket(payment.store);
+        }
+        storeTotals[payment.store].creditPaymentsLRD += appliedLRD;
+        storeTotals[payment.store].creditPaymentsUSD += appliedUSD;
+        storeTotals[payment.store].creditPaymentsCount += 1;
+      }
+    });
+
+    // Attach current outstanding credit balance per store (useful for Store Performance table)
+    const unpaidCreditsQuery = { status: { $in: ['pending', 'partial'] } };
+    if (!isAllStores) {
+      unpaidCreditsQuery.store = store;
+    }
+    const allUnpaidCredits = await Credit.find(unpaidCreditsQuery).lean();
+    allUnpaidCredits.forEach((credit) => {
+      const cTotalLRD = Number(credit.totalLRD) || 0;
+      const cTotalUSD = Number(credit.totalUSD) || 0;
+      const paidLRD = Number(credit.amountPaidLRD) || 0;
+      const remLRD = Math.max(0, cTotalLRD - paidLRD);
+      if (remLRD <= 0.001) return;
+      const lastPayment = Array.isArray(credit.payments) && credit.payments.length > 0
+        ? credit.payments[credit.payments.length - 1]
+        : null;
+      const rate = (lastPayment && Number(lastPayment.currencyRate)) || (cTotalUSD > 0 ? cTotalLRD / cTotalUSD : 197) || 197;
+      const remUSD = cTotalLRD > 0 && cTotalUSD > 0 ? cTotalUSD * (remLRD / cTotalLRD) : remLRD / rate;
+
+      if (credit.store) {
+        if (!storeTotals[credit.store]) {
+          storeTotals[credit.store] = createStoreBucket(credit.store);
+        }
+        storeTotals[credit.store].outstandingCreditLRD += remLRD;
+        storeTotals[credit.store].outstandingCreditUSD += remUSD;
+        storeTotals[credit.store].outstandingCreditCount += 1;
+      }
+    });
+
+    // Round credit totals cleanly
+    Object.keys(creditTotals).forEach((k) => {
+      if (!k.toLowerCase().includes('count')) {
+        creditTotals[k] = round2(creditTotals[k]);
+      }
+    });
+
+    overallTotals.creditSalesLRD = creditTotals.creditSalesLRD;
+    overallTotals.creditSalesUSD = creditTotals.creditSalesUSD;
+    overallTotals.creditSalesCount = creditTotals.creditSalesCount;
+    overallTotals.creditPaymentsLRD = creditTotals.creditPaymentsLRD;
+    overallTotals.creditPaymentsUSD = creditTotals.creditPaymentsUSD;
+    overallTotals.creditPaymentsCount = creditTotals.creditPaymentsCount;
+
     // Ensure no negative values in the totals
     Object.keys(dailyTotals).forEach(key => {
       dailyTotals[key].totalLRD = Math.max(0, dailyTotals[key].totalLRD);
       dailyTotals[key].totalUSD = Math.max(0, dailyTotals[key].totalUSD);
       dailyTotals[key].items = Math.max(0, dailyTotals[key].items);
+      dailyTotals[key].creditLRD = round2(Math.max(0, dailyTotals[key].creditLRD));
+      dailyTotals[key].creditUSD = round2(Math.max(0, dailyTotals[key].creditUSD));
+      dailyTotals[key].creditPaymentsLRD = round2(Math.max(0, dailyTotals[key].creditPaymentsLRD));
+      dailyTotals[key].creditPaymentsUSD = round2(Math.max(0, dailyTotals[key].creditPaymentsUSD));
     });
 
     Object.keys(storeTotals).forEach(key => {
       storeTotals[key].totalLRD = Math.max(0, storeTotals[key].totalLRD);
       storeTotals[key].totalUSD = Math.max(0, storeTotals[key].totalUSD);
       storeTotals[key].items = Math.max(0, storeTotals[key].items);
+      storeTotals[key].creditLRD = round2(Math.max(0, storeTotals[key].creditLRD));
+      storeTotals[key].creditUSD = round2(Math.max(0, storeTotals[key].creditUSD));
+      storeTotals[key].creditPaymentsLRD = round2(Math.max(0, storeTotals[key].creditPaymentsLRD));
+      storeTotals[key].creditPaymentsUSD = round2(Math.max(0, storeTotals[key].creditPaymentsUSD));
+      storeTotals[key].outstandingCreditLRD = round2(Math.max(0, storeTotals[key].outstandingCreditLRD));
+      storeTotals[key].outstandingCreditUSD = round2(Math.max(0, storeTotals[key].outstandingCreditUSD));
     });
 
     Object.keys(productTotals).forEach(key => {
@@ -671,6 +852,7 @@ const getSalesReport = async (req, res) => {
 
     res.json({
       summary: overallTotals,
+      creditTotals,
       dailyTotals: dailyTotalsArray,
       productTotals: productTotalsArray,
       storeTotals: storeTotalsArray,

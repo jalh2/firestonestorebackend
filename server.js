@@ -25,6 +25,7 @@ require('./models/User');
 require('./models/CurrencyRate');
 require('./models/Credit');
 require('./models/Creditor');
+require('./models/CreditPayment');
 require('./models/AuditLog');
 const productRoutes = require('./routes/productRoutes');
 const transactionRoutes = require('./routes/transactionRoutes');

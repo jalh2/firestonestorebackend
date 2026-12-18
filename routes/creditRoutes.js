@@ -16,6 +16,9 @@ router.post('/', creditController.createCredit);
 // Pay for a specific credit
 router.post('/:id/pay', creditController.payCredit);
 
+// Get credit payments (must come before /:id)
+router.get('/payments', creditController.getCreditPayments);
+
 // Get credit balance summary
 router.get('/balance', creditController.getCreditBalance);
 

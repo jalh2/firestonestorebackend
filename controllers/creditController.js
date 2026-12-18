@@ -1,5 +1,6 @@
 const Credit = require('../models/Credit');
 const Creditor = require('../models/Creditor');
+const CreditPayment = require('../models/CreditPayment');
 const Product = require('../models/Product');
 const Transaction = require('../models/Transaction');
 const { logAction } = require('../utils/auditLogger');
@@ -9,6 +10,11 @@ const {
   resolveOrCreateCreditor,
   recalculateCreditorTotals
 } = require('../utils/creditorHelper');
+const {
+  generateReceiptNumber,
+  summarizeCreditItems,
+  fetchCombinedCreditPayments
+} = require('../utils/creditPaymentHelper');
 
 // Create / register a new employee creditor initialized with 0 balance
 const createCreditor = async (req, res) => {
@@ -328,13 +334,47 @@ const getCreditorById = async (req, res) => {
     }
 
     const credits = await Credit.find(creditQuery).sort({ date: -1 });
+    const { payments, summary: paymentSummary } = await fetchCombinedCreditPayments({
+      store,
+      creditorId: creditor._id,
+      startDate,
+      endDate
+    });
 
     res.json({
       creditor,
-      credits
+      credits,
+      payments,
+      paymentSummary
     });
   } catch (error) {
     console.error('Error fetching creditor details:', error);
+    res.status(500).json({ error: error.message });
+  }
+};
+
+// Get credit payments (for store, allStores, or a specific creditor / employee)
+const getCreditPayments = async (req, res) => {
+  try {
+    const { store, allStores, creditorId, employeeId, startDate, endDate } = req.query;
+    const isAllStores = allStores === 'true';
+
+    if (!isAllStores && !store) {
+      return res.status(400).json({ error: 'Store parameter is required' });
+    }
+
+    const result = await fetchCombinedCreditPayments({
+      store,
+      allStores: isAllStores,
+      creditorId: creditorId || null,
+      employeeId: employeeId || '',
+      startDate: startDate || null,
+      endDate: endDate || null
+    });
+
+    res.json(result);
+  } catch (error) {
+    console.error('Error fetching credit payments:', error);
     res.status(500).json({ error: error.message });
   }
 };
@@ -350,7 +390,10 @@ const payCreditorBalance = async (req, res) => {
       amountReceivedUSD,
       change,
       changeCurrency,
-      currencyRate
+      currencyRate,
+      cashierName,
+      cashierId,
+      notes
     } = req.body;
 
     if (!store) {
@@ -398,9 +441,12 @@ const payCreditorBalance = async (req, res) => {
       (sum, c) => sum + Math.max(0, (Number(c.totalLRD) || 0) - (Number(c.amountPaidLRD) || 0)),
       0
     );
+    const balanceBeforeLRD = round2(totalRemainingLRD);
+    const balanceBeforeUSD = round2(balanceBeforeLRD / EXCHANGE_RATE);
 
     const paymentValueLRD = (amountReceivedLRD || 0) + ((amountReceivedUSD || 0) * EXCHANGE_RATE);
-    const totalAppliedLRD = Math.min(paymentValueLRD, totalRemainingLRD);
+    const totalAppliedLRD = round2(Math.min(paymentValueLRD, totalRemainingLRD));
+    const totalAppliedUSD = round2(totalAppliedLRD / EXCHANGE_RATE);
 
     // Determine which credits are touched and collect productsSold for transaction record
     let budgetLRD = totalAppliedLRD;
@@ -412,14 +458,20 @@ const payCreditorBalance = async (req, res) => {
       const creditRemaining = Math.max(0, (Number(credit.totalLRD) || 0) - (Number(credit.amountPaidLRD) || 0));
       if (creditRemaining <= 0.001) continue;
 
-      const applied = Math.min(budgetLRD, creditRemaining);
+      const applied = round2(Math.min(budgetLRD, creditRemaining));
       const isCreditPaidInFull = applied >= creditRemaining - 0.001;
-      allocations.push({ credit, applied, isCreditPaidInFull });
+      const previousStatus = credit.status || 'pending';
+      allocations.push({ credit, applied, isCreditPaidInFull, previousStatus });
       if (Array.isArray(credit.productsSold)) {
         affectedProducts.push(...credit.productsSold);
       }
-      budgetLRD -= applied;
+      budgetLRD = Math.max(0, budgetLRD - applied);
     }
+
+    const recordedBy = cashierName || req.actor?.username || '';
+    const recordedByRole = req.actor?.userType || '';
+    const paymentDate = new Date();
+    const resolvedChangeCurrency = currency === 'BOTH' ? (changeCurrency || 'LRD') : currency;
 
     const transaction = new Transaction({
       productsSold: affectedProducts,
@@ -431,31 +483,36 @@ const payCreditorBalance = async (req, res) => {
       amountReceivedLRD: currency === 'USD' ? 0 : amountReceivedLRD,
       amountReceivedUSD: currency === 'LRD' ? 0 : amountReceivedUSD,
       change: change || 0,
-      changeCurrency: currency === 'BOTH' ? changeCurrency : currency,
-      totalLRD: round2(totalAppliedLRD),
-      totalUSD: round2(totalAppliedLRD / EXCHANGE_RATE),
+      changeCurrency: resolvedChangeCurrency,
+      totalLRD: totalAppliedLRD,
+      totalUSD: totalAppliedUSD,
+      cashierId: cashierId || undefined,
+      cashierName: recordedBy || undefined,
+      date: paymentDate,
       type: 'sale'
     });
 
     await transaction.save();
 
     const updatedCredits = [];
-    for (const { credit, applied, isCreditPaidInFull } of allocations) {
+    const paymentAllocations = [];
+    for (const { credit, applied, isCreditPaidInFull, previousStatus } of allocations) {
       const shareRatio = totalAppliedLRD > 0 ? applied / totalAppliedLRD : 0;
       credit.payments.push({
         amountLRD: currency === 'USD' ? 0 : round2((amountReceivedLRD || 0) * shareRatio),
         amountUSD: currency === 'LRD' ? 0 : round2((amountReceivedUSD || 0) * shareRatio),
         currency,
         change: 0,
-        changeCurrency: currency === 'BOTH' ? changeCurrency : currency,
+        changeCurrency: resolvedChangeCurrency,
         currencyRate: EXCHANGE_RATE,
-        transaction: transaction._id
+        transaction: transaction._id,
+        date: paymentDate
       });
 
       credit.amountPaidLRD = round2((Number(credit.amountPaidLRD) || 0) + applied);
       if (isCreditPaidInFull) {
         credit.status = 'paid';
-        credit.paidAt = new Date();
+        credit.paidAt = paymentDate;
         credit.paymentTransaction = transaction._id;
       } else {
         credit.status = 'partial';
@@ -463,9 +520,51 @@ const payCreditorBalance = async (req, res) => {
 
       await credit.save();
       updatedCredits.push(credit);
+
+      paymentAllocations.push({
+        creditId: credit._id,
+        creditDate: credit.date,
+        appliedLRD: applied,
+        appliedUSD: round2(applied / EXCHANGE_RATE),
+        previousStatus,
+        newStatus: credit.status,
+        creditTotalLRD: round2(credit.totalLRD),
+        creditRemainingAfterLRD: Math.max(0, round2((Number(credit.totalLRD) || 0) - (Number(credit.amountPaidLRD) || 0))),
+        itemsSummary: summarizeCreditItems(credit.productsSold)
+      });
     }
 
     const updatedCreditor = await recalculateCreditorTotals(creditor._id, EXCHANGE_RATE);
+    const balanceAfterLRD = round2(updatedCreditor ? updatedCreditor.creditBalanceLRD : Math.max(0, balanceBeforeLRD - totalAppliedLRD));
+    const balanceAfterUSD = round2(updatedCreditor ? updatedCreditor.creditBalanceUSD : balanceAfterLRD / EXCHANGE_RATE);
+
+    const creditPayment = new CreditPayment({
+      store,
+      creditorId: creditor._id,
+      customerName: creditor.fullName,
+      employeeId: creditor.employeeId,
+      paymentScope: 'balance',
+      currency,
+      amountReceivedLRD: currency === 'USD' ? 0 : round2(amountReceivedLRD || 0),
+      amountReceivedUSD: currency === 'LRD' ? 0 : round2(amountReceivedUSD || 0),
+      amountAppliedLRD: totalAppliedLRD,
+      amountAppliedUSD: totalAppliedUSD,
+      change: round2(change || 0),
+      changeCurrency: resolvedChangeCurrency,
+      currencyRate: EXCHANGE_RATE,
+      balanceBeforeLRD,
+      balanceAfterLRD,
+      balanceBeforeUSD,
+      balanceAfterUSD,
+      allocations: paymentAllocations,
+      transactionId: transaction._id,
+      recordedBy,
+      recordedByRole,
+      notes: typeof notes === 'string' ? notes.trim() : '',
+      date: paymentDate
+    });
+    creditPayment.receiptNumber = generateReceiptNumber(creditPayment._id, paymentDate);
+    await creditPayment.save();
 
     await logAction({
       req,
@@ -474,16 +573,18 @@ const payCreditorBalance = async (req, res) => {
       store,
       targetType: 'Creditor',
       targetId: creditor._id,
-      summary: `Recorded ${currency} consolidated credit payment for "${creditor.fullName}" (ID #: ${creditor.employeeId}) across ${updatedCredits.length} credit(s) — Remaining: LRD ${Number(updatedCreditor.creditBalanceLRD || 0).toFixed(2)}`,
+      summary: `Recorded ${currency} consolidated credit payment (${creditPayment.receiptNumber}) for "${creditor.fullName}" (ID #: ${creditor.employeeId}) across ${updatedCredits.length} credit(s) — Remaining: LRD ${Number(updatedCreditor.creditBalanceLRD || 0).toFixed(2)}`,
       details: {
         creditorId: String(creditor._id),
+        paymentId: String(creditPayment._id),
+        receiptNumber: creditPayment.receiptNumber,
         transactionId: String(transaction._id),
         customerName: creditor.fullName,
         employeeId: creditor.employeeId,
         currency,
         amountReceivedLRD: amountReceivedLRD || 0,
         amountReceivedUSD: amountReceivedUSD || 0,
-        appliedLRD: round2(totalAppliedLRD),
+        appliedLRD: totalAppliedLRD,
         affectedCreditIds: updatedCredits.map((c) => String(c._id)),
         newBalanceLRD: updatedCreditor.creditBalanceLRD
       }
@@ -492,7 +593,8 @@ const payCreditorBalance = async (req, res) => {
     res.status(200).json({
       creditor: updatedCreditor,
       transaction,
-      updatedCredits
+      updatedCredits,
+      payment: creditPayment
     });
   } catch (error) {
     console.error('Creditor balance payment error:', error);
@@ -752,7 +854,10 @@ const payCredit = async (req, res) => {
       amountReceivedUSD,
       change,
       changeCurrency,
-      currencyRate
+      currencyRate,
+      cashierName,
+      cashierId,
+      notes
     } = req.body;
 
     if (!store) {
@@ -787,10 +892,27 @@ const payCredit = async (req, res) => {
       return res.status(400).json({ error: 'Invalid payment currency' });
     }
 
+    // Capture creditor balance before payment (if linked to a creditor)
+    let creditorBefore = null;
+    if (credit.creditorId) {
+      creditorBefore = await recalculateCreditorTotals(credit.creditorId, EXCHANGE_RATE);
+    }
+
     // Compute the value of this payment in LRD and the remaining balance
     const paymentValueLRD = (amountReceivedLRD || 0) + ((amountReceivedUSD || 0) * EXCHANGE_RATE);
-    const remainingLRD = Math.max(0, credit.totalLRD - (credit.amountPaidLRD || 0));
+    const remainingLRD = Math.max(0, (Number(credit.totalLRD) || 0) - (Number(credit.amountPaidLRD) || 0));
+    const appliedLRD = round2(Math.min(paymentValueLRD, remainingLRD));
+    const appliedUSD = round2(appliedLRD / EXCHANGE_RATE);
     const isPaidInFull = paymentValueLRD >= remainingLRD - 0.001;
+    const previousStatus = credit.status || 'pending';
+
+    const balanceBeforeLRD = round2(creditorBefore ? creditorBefore.creditBalanceLRD : remainingLRD);
+    const balanceBeforeUSD = round2(creditorBefore ? creditorBefore.creditBalanceUSD : remainingLRD / EXCHANGE_RATE);
+
+    const recordedBy = cashierName || req.actor?.username || '';
+    const recordedByRole = req.actor?.userType || '';
+    const paymentDate = new Date();
+    const resolvedChangeCurrency = currency === 'BOTH' ? (changeCurrency || 'LRD') : currency;
 
     // Create a transaction for the payment
     const transaction = new Transaction({
@@ -800,12 +922,16 @@ const payCredit = async (req, res) => {
       customerName: credit.customerName,
       employeeId: credit.employeeId || '',
       creditorId: credit.creditorId || null,
+      creditId: credit._id,
       amountReceivedLRD: currency === 'USD' ? 0 : amountReceivedLRD,
       amountReceivedUSD: currency === 'LRD' ? 0 : amountReceivedUSD,
-      change,
-      changeCurrency: currency === 'BOTH' ? changeCurrency : currency,
-      totalLRD: isPaidInFull ? credit.totalLRD : paymentValueLRD,
-      totalUSD: isPaidInFull ? credit.totalUSD : paymentValueLRD / EXCHANGE_RATE,
+      change: change || 0,
+      changeCurrency: resolvedChangeCurrency,
+      totalLRD: appliedLRD,
+      totalUSD: appliedUSD,
+      cashierId: cashierId || undefined,
+      cashierName: recordedBy || undefined,
+      date: paymentDate,
       type: 'sale'
     });
 
@@ -813,19 +939,20 @@ const payCredit = async (req, res) => {
 
     // Record the payment on the credit
     credit.payments.push({
-      amountLRD: amountReceivedLRD || 0,
-      amountUSD: amountReceivedUSD || 0,
+      amountLRD: currency === 'USD' ? 0 : round2(amountReceivedLRD || 0),
+      amountUSD: currency === 'LRD' ? 0 : round2(amountReceivedUSD || 0),
       currency,
-      change: change || 0,
-      changeCurrency: currency === 'BOTH' ? changeCurrency : currency,
+      change: round2(change || 0),
+      changeCurrency: resolvedChangeCurrency,
       currencyRate: EXCHANGE_RATE,
-      transaction: transaction._id
+      transaction: transaction._id,
+      date: paymentDate
     });
-    credit.amountPaidLRD = (credit.amountPaidLRD || 0) + Math.min(paymentValueLRD, remainingLRD);
+    credit.amountPaidLRD = round2((Number(credit.amountPaidLRD) || 0) + appliedLRD);
 
     if (isPaidInFull) {
       credit.status = 'paid';
-      credit.paidAt = new Date();
+      credit.paidAt = paymentDate;
       credit.paymentTransaction = transaction._id;
     } else {
       credit.status = 'partial';
@@ -837,7 +964,49 @@ const payCredit = async (req, res) => {
       updatedCreditor = await recalculateCreditorTotals(credit.creditorId, EXCHANGE_RATE);
     }
 
-    const newRemainingLRD = Math.max(0, (credit.totalLRD || 0) - (credit.amountPaidLRD || 0));
+    const newRemainingLRD = Math.max(0, round2((Number(credit.totalLRD) || 0) - (Number(credit.amountPaidLRD) || 0)));
+    const balanceAfterLRD = round2(updatedCreditor ? updatedCreditor.creditBalanceLRD : newRemainingLRD);
+    const balanceAfterUSD = round2(updatedCreditor ? updatedCreditor.creditBalanceUSD : newRemainingLRD / EXCHANGE_RATE);
+
+    const creditPayment = new CreditPayment({
+      store,
+      creditorId: credit.creditorId || null,
+      customerName: credit.customerName,
+      employeeId: credit.employeeId || '',
+      paymentScope: 'credit',
+      currency,
+      amountReceivedLRD: currency === 'USD' ? 0 : round2(amountReceivedLRD || 0),
+      amountReceivedUSD: currency === 'LRD' ? 0 : round2(amountReceivedUSD || 0),
+      amountAppliedLRD: appliedLRD,
+      amountAppliedUSD: appliedUSD,
+      change: round2(change || 0),
+      changeCurrency: resolvedChangeCurrency,
+      currencyRate: EXCHANGE_RATE,
+      balanceBeforeLRD,
+      balanceAfterLRD,
+      balanceBeforeUSD,
+      balanceAfterUSD,
+      allocations: [
+        {
+          creditId: credit._id,
+          creditDate: credit.date,
+          appliedLRD,
+          appliedUSD,
+          previousStatus,
+          newStatus: credit.status,
+          creditTotalLRD: round2(credit.totalLRD),
+          creditRemainingAfterLRD: newRemainingLRD,
+          itemsSummary: summarizeCreditItems(credit.productsSold)
+        }
+      ],
+      transactionId: transaction._id,
+      recordedBy,
+      recordedByRole,
+      notes: typeof notes === 'string' ? notes.trim() : '',
+      date: paymentDate
+    });
+    creditPayment.receiptNumber = generateReceiptNumber(creditPayment._id, paymentDate);
+    await creditPayment.save();
 
     await logAction({
       req,
@@ -846,9 +1015,11 @@ const payCredit = async (req, res) => {
       store,
       targetType: 'Credit',
       targetId: credit._id,
-      summary: `Recorded ${currency} credit payment for "${credit.customerName}"${credit.employeeId ? ` (ID #: ${credit.employeeId})` : ''} (Status: ${credit.status}, Remaining: LRD ${newRemainingLRD.toFixed(2)})`,
+      summary: `Recorded ${currency} credit payment (${creditPayment.receiptNumber}) for "${credit.customerName}"${credit.employeeId ? ` (ID #: ${credit.employeeId})` : ''} (Status: ${credit.status}, Remaining: LRD ${newRemainingLRD.toFixed(2)})`,
       details: {
         creditId: String(credit._id),
+        paymentId: String(creditPayment._id),
+        receiptNumber: creditPayment.receiptNumber,
         creditorId: credit.creditorId ? String(credit.creditorId) : null,
         transactionId: String(transaction._id),
         customerName: credit.customerName,
@@ -857,6 +1028,7 @@ const payCredit = async (req, res) => {
         amountReceivedLRD: amountReceivedLRD || 0,
         amountReceivedUSD: amountReceivedUSD || 0,
         paymentValueLRD: Number(paymentValueLRD.toFixed(2)),
+        appliedLRD,
         remainingLRD: Number(newRemainingLRD.toFixed(2)),
         newStatus: credit.status
       }
@@ -865,7 +1037,8 @@ const payCredit = async (req, res) => {
     res.status(200).json({
       credit,
       transaction,
-      creditor: updatedCreditor
+      creditor: updatedCreditor,
+      payment: creditPayment
     });
   } catch (error) {
     console.error('Credit payment error:', error);
@@ -922,78 +1095,142 @@ const getCreditsByDateRange = async (req, res) => {
   }
 };
 
-// Get credit balance summary for a store
+// Get credit balance summary for a store (or all stores when allStores=true)
 const getCreditBalance = async (req, res) => {
   try {
-    const { store } = req.query;
+    const { store, allStores } = req.query;
+    const isAllStores = allStores === 'true';
 
-    if (!store) {
+    if (!isAllStores && !store) {
       return res.status(400).json({ error: 'Store parameter is required' });
     }
 
-    // Get unpaid credits (pending + partially paid)
-    const pendingCredits = await Credit.find({ store, status: { $in: ['pending', 'partial'] } });
+    const baseQuery = isAllStores ? {} : { store };
 
-    // Calculate outstanding balances for unpaid credits
-    const pendingTotals = pendingCredits.reduce((acc, credit) => {
-      const lastPayment = credit.payments[credit.payments.length - 1];
-      const rate = (lastPayment && lastPayment.currencyRate) || 197;
-      const remainingLRD = Math.max(0, credit.totalLRD - (credit.amountPaidLRD || 0));
-      const remainingUSD = remainingLRD / rate;
-      acc.totalLRD += remainingLRD;
-      acc.totalUSD += remainingUSD;
-      acc.count += 1;
+    const allCredits = await Credit.find(baseQuery).sort({ date: -1 });
 
-      // Count by preferred currency
-      if (credit.preferredCurrency === 'LRD') {
-        acc.lrdCount += 1;
-        acc.lrdTotal += remainingLRD;
+    const pendingTotals = {
+      totalLRD: 0,
+      totalUSD: 0,
+      count: 0,
+      partialCount: 0,
+      lrdCount: 0,
+      usdCount: 0,
+      lrdTotal: 0,
+      usdTotal: 0
+    };
+
+    const paidTotals = {
+      totalLRD: 0,
+      totalUSD: 0,
+      count: 0,
+      lrdCount: 0,
+      usdCount: 0,
+      lrdTotal: 0,
+      usdTotal: 0
+    };
+
+    const grandTotals = {
+      totalLRD: 0,
+      totalUSD: 0,
+      count: 0,
+      lrdCount: 0,
+      usdCount: 0,
+      lrdTotal: 0,
+      usdTotal: 0
+    };
+
+    allCredits.forEach((credit) => {
+      const cTotalLRD = Number(credit.totalLRD) || 0;
+      const cTotalUSD = Number(credit.totalUSD) || 0;
+      const lastPayment = Array.isArray(credit.payments) && credit.payments.length > 0
+        ? credit.payments[credit.payments.length - 1]
+        : null;
+      const rate = (lastPayment && Number(lastPayment.currencyRate)) || (cTotalUSD > 0 ? cTotalLRD / cTotalUSD : 197) || 197;
+
+      const isPaid = credit.status === 'paid';
+      const paidLRD = isPaid ? cTotalLRD : Math.min(cTotalLRD, Number(credit.amountPaidLRD) || 0);
+      const remainingLRD = isPaid ? 0 : Math.max(0, cTotalLRD - paidLRD);
+
+      let paidUSD = 0;
+      let remainingUSD = 0;
+      if (isPaid) {
+        paidUSD = cTotalUSD > 0 ? cTotalUSD : paidLRD / rate;
+        remainingUSD = 0;
+      } else if (paidLRD <= 0) {
+        paidUSD = 0;
+        remainingUSD = cTotalUSD > 0 ? cTotalUSD : remainingLRD / rate;
+      } else if (cTotalLRD > 0 && cTotalUSD > 0) {
+        paidUSD = cTotalUSD * (paidLRD / cTotalLRD);
+        remainingUSD = cTotalUSD * (remainingLRD / cTotalLRD);
       } else {
-        acc.usdCount += 1;
-        acc.usdTotal += remainingUSD;
+        paidUSD = paidLRD / rate;
+        remainingUSD = remainingLRD / rate;
       }
 
-      return acc;
-    }, { totalLRD: 0, totalUSD: 0, count: 0, lrdCount: 0, usdCount: 0, lrdTotal: 0, usdTotal: 0 });
-
-    // Get paid credits
-    const paidCredits = await Credit.find({ store, status: 'paid' });
-
-    // Calculate totals for paid credits
-    const paidTotals = paidCredits.reduce((acc, credit) => {
-      acc.totalLRD += credit.totalLRD;
-      acc.totalUSD += credit.totalUSD;
-      acc.count += 1;
-
-      // Count by preferred currency
+      // Grand totals
+      grandTotals.totalLRD += cTotalLRD;
+      grandTotals.totalUSD += cTotalUSD > 0 ? cTotalUSD : cTotalLRD / rate;
+      grandTotals.count += 1;
       if (credit.preferredCurrency === 'LRD') {
-        acc.lrdCount += 1;
-        acc.lrdTotal += credit.totalLRD;
+        grandTotals.lrdCount += 1;
+        grandTotals.lrdTotal += cTotalLRD;
       } else {
-        acc.usdCount += 1;
-        acc.usdTotal += credit.totalUSD;
+        grandTotals.usdCount += 1;
+        grandTotals.usdTotal += cTotalUSD > 0 ? cTotalUSD : cTotalLRD / rate;
       }
 
-      return acc;
-    }, { totalLRD: 0, totalUSD: 0, count: 0, lrdCount: 0, usdCount: 0, lrdTotal: 0, usdTotal: 0 });
+      // Outstanding (pending + partial)
+      if (!isPaid && remainingLRD > 0.001) {
+        pendingTotals.totalLRD += remainingLRD;
+        pendingTotals.totalUSD += remainingUSD;
+        pendingTotals.count += 1;
+        if (credit.status === 'partial') {
+          pendingTotals.partialCount += 1;
+        }
+        if (credit.preferredCurrency === 'LRD') {
+          pendingTotals.lrdCount += 1;
+          pendingTotals.lrdTotal += remainingLRD;
+        } else {
+          pendingTotals.usdCount += 1;
+          pendingTotals.usdTotal += remainingUSD;
+        }
+      }
 
-    // Get recent credits (both pending and paid)
-    const recentCredits = await Credit.find({ store })
-      .sort({ date: -1 })
-      .limit(20);
+      // Paid amounts (full + partial payments received toward credits)
+      if (paidLRD > 0.001) {
+        paidTotals.totalLRD += paidLRD;
+        paidTotals.totalUSD += paidUSD;
+        if (isPaid) {
+          paidTotals.count += 1;
+          if (credit.preferredCurrency === 'LRD') {
+            paidTotals.lrdCount += 1;
+          } else {
+            paidTotals.usdCount += 1;
+          }
+        }
+        if (credit.preferredCurrency === 'LRD') {
+          paidTotals.lrdTotal += paidLRD;
+        } else {
+          paidTotals.usdTotal += paidUSD;
+        }
+      }
+    });
+
+    const roundGroup = (g) => ({
+      ...g,
+      totalLRD: round2(g.totalLRD),
+      totalUSD: round2(g.totalUSD),
+      lrdTotal: round2(g.lrdTotal),
+      usdTotal: round2(g.usdTotal)
+    });
+
+    const recentCredits = allCredits.slice(0, 20);
 
     res.json({
-      pending: pendingTotals,
-      paid: paidTotals,
-      total: {
-        totalLRD: pendingTotals.totalLRD + paidTotals.totalLRD,
-        totalUSD: pendingTotals.totalUSD + paidTotals.totalUSD,
-        count: pendingTotals.count + paidTotals.count,
-        lrdCount: pendingTotals.lrdCount + paidTotals.lrdCount,
-        usdCount: pendingTotals.usdCount + paidTotals.usdCount,
-        lrdTotal: pendingTotals.lrdTotal + paidTotals.lrdTotal,
-        usdTotal: pendingTotals.usdTotal + paidTotals.usdTotal
-      },
+      pending: roundGroup(pendingTotals),
+      paid: roundGroup(paidTotals),
+      total: roundGroup(grandTotals),
       recentCredits
     });
   } catch (error) {
@@ -1007,6 +1244,7 @@ module.exports = {
   getCreditors,
   searchCreditors,
   getCreditorById,
+  getCreditPayments,
   payCreditorBalance,
   createCredit,
   getCredits,
